@@ -157,6 +157,8 @@ const AUTH = (function(){
   function errMsg(code, body){
     const m = String((body && (body.msg || body.error_description || body.message)) || '');
     if(/invalid login|invalid_credentials/i.test(m + (body&&body.error_code||''))) return '아이디 또는 비밀번호가 맞지 않아요.';
+    if(/already registered|already been registered|user_already_exists/i.test(m + (body&&body.error_code||''))) return '이미 있는 아이디예요. 다른 아이디로 해 보세요.';
+    if(/too_many_attempts/i.test(m)) return '입장 코드를 너무 많이 틀렸어요. 선생님께 문의해 주세요.';
     if(/rate limit|too many/i.test(m)) return '시도가 너무 많아요. 잠시 뒤에 다시 해 주세요.';
     if(/same password|different from the old/i.test(m)) return '지금 비밀번호와 다른 비밀번호로 해 주세요.';
     if(/at least|weak|short/i.test(m)) return '비밀번호는 '+C.minPassword+'자 이상으로 해 주세요.';
@@ -186,14 +188,32 @@ const AUTH = (function(){
     if(!r.ok) return errMsg(r.status, r.body);
     adopt(r.body); return '';
   }
+  const ID_RE = /^[a-z0-9._-]{3,20}$/;
+  async function signUp(id, pw, pw2){
+    id = String(id||'').trim().toLowerCase();
+    if(!ID_RE.test(id)) return '아이디는 영어 소문자·숫자·( . _ - )로 3~20자여야 해요.';
+    if(String(pw).length < C.minPassword) return '비밀번호는 '+C.minPassword+'자 이상으로 해 주세요.';
+    if(pw !== pw2) return '비밀번호 확인이 달라요.';
+    const r = await api('/auth/v1/signup', { method:'POST', body: JSON.stringify({ email: toEmail(id), password: pw }) }, false);
+    if(!r.ok) return errMsg(r.status, r.body);
+    if(!r.body || !r.body.access_token) return '가입은 됐지만 바로 로그인되지 않았어요. 선생님께 알려 주세요.';
+    adopt(r.body); return '';
+  }
+  async function redeem(code){
+    const r = await api('/rest/v1/rpc/redeem_code', { method:'POST', body: JSON.stringify({ c: String(code||'') }) });
+    if(!r.ok) return errMsg(r.status, r.body);
+    return r.body === true ? '' : '입장 코드가 맞지 않아요. 다시 확인해 주세요.';
+  }
   /* ----- 내용(교재 데이터) : 로그인한 사람에게만 내려옴 ----- */
   async function loadContent(){
     const r = await api('/rest/v1/app_content?select=name,body&order=name.asc');
-    if(!r.ok || !Array.isArray(r.body) || r.body.length < 3){ if(r.status===401){ clearSess(); } return false; }
+    if(r.status===401){ clearSess(); return 'expired'; }
+    if(!r.ok || !Array.isArray(r.body)) return 'fail';
+    if(r.body.length < 3) return 'nocode';
     const order = ['data_lessons.js','data_quiz.js','data_sheet.js'];
     const code = order.map(n => (r.body.find(x=>x.name===n)||{}).body || '').join('\n');
     const s = document.createElement('script'); s.textContent = code; document.head.appendChild(s); s.remove();
-    return true;
+    return 'ok';
   }
   /* ----- 학습 기록 동기화 ----- */
   const kProg = () => BASE + '::' + uid, kDirty = () => BASE + '::dirty::' + uid;
@@ -244,6 +264,7 @@ const AUTH = (function(){
       '#auth{position:fixed;inset:0;z-index:100;background:linear-gradient(160deg,#eff6ff,#f4f6fb 55%,#fff7ed);display:flex;align-items:center;justify-content:center;padding:18px;overflow:auto}',
       '#auth .box{width:100%;max-width:400px;background:#fff;border:1px solid var(--bd);border-radius:18px;padding:24px 20px;box-shadow:0 10px 30px rgba(15,23,42,.10)}',
       '#auth h1{margin:0 0 4px;font-size:1.35rem}#auth .sub{color:var(--mu);font-size:.85rem;margin:0 0 16px}',
+      '#auth .seg{display:flex;background:#eef2f7;border-radius:12px;padding:4px;margin-bottom:14px}','#auth .seg button{flex:1;border:0;background:transparent;padding:9px;border-radius:9px;font:inherit;font-weight:700;color:var(--mu);cursor:pointer}','#auth .seg button.on{background:#fff;color:var(--pr);box-shadow:0 1px 3px rgba(0,0,0,.12)}',
       '#auth label{display:block;font-size:.8rem;font-weight:700;margin:10px 0 4px}',
       '#auth input[type=text],#auth input[type=password]{width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:10px;font:inherit;background:#fff}',
       '#auth input:focus{outline:2px solid var(--pr);border-color:transparent}',
@@ -261,30 +282,58 @@ const AUTH = (function(){
   }
   function el(tag, attrs, kids){ const e = document.createElement(tag); Object.entries(attrs||{}).forEach(([k,v])=>{ if(k==='class') e.className=v; else if(k==='text') e.textContent=v; else e.setAttribute(k,v); }); (kids||[]).forEach(c=>e.appendChild(c)); return e; }
 
-  function showLogin(onOk, note){
+  function showLogin(onOk, note, startMode){
     css(); document.body.classList.add('locked');
+    let mode = startMode || 'login';
     const root = el('div', {id:'auth'}); const box = el('div', {class:'box'}); root.appendChild(box); document.body.appendChild(root);
-    box.appendChild(el('h1', {text:'📘 '+C.title}));
-    box.appendChild(el('p', {class:'sub', text:C.subtitle}));
-    const form = el('form', {autocomplete:'on'}); box.appendChild(form);
-    form.appendChild(el('label', {for:'au-name', text:'아이디'}));
-    const nameIn = el('input', {type:'text', id:'au-name', maxlength:'30', placeholder:'선생님이 알려 준 아이디', autocomplete:'username', autocapitalize:'none', autocorrect:'off', spellcheck:'false'}); form.appendChild(nameIn);
-    form.appendChild(el('label', {for:'au-pw', text:'비밀번호'}));
-    const pwIn = el('input', {type:'password', id:'au-pw', autocomplete:'current-password'}); form.appendChild(pwIn);
-    const remLabel = el('label', {class:'rem'}); const rem = el('input', {type:'checkbox', id:'au-rem'}); rem.checked = true; remLabel.appendChild(rem); remLabel.appendChild(document.createTextNode('이 기기에서 로그인 유지')); form.appendChild(remLabel);
-    const go = el('button', {type:'submit', class:'go', text:'로그인'}); form.appendChild(go);
-    const msg = el('div', {class:'msg', role:'alert', text: note||''}); form.appendChild(msg);
-    form.onsubmit = async ev => {
-      ev.preventDefault();
-      if(!nameIn.value.trim() || !pwIn.value){ msg.textContent = '아이디와 비밀번호를 입력해 주세요.'; return; }
-      go.disabled = true; go.textContent = '확인 중…'; msg.textContent = '';
-      remember = rem.checked;
-      let err = ''; try{ err = await signIn(nameIn.value, pwIn.value); }catch(e){ err = '인터넷 연결을 확인해 주세요.'; }
-      if(err){ msg.textContent = err; go.disabled = false; go.textContent = '로그인'; return; }
-      root.remove(); document.body.classList.remove('locked'); onOk();
-    };
-    box.appendChild(el('p', {class:'note', text:'아이디는 선생님이 만들어 줘요. 비밀번호를 잊으면 선생님께 말해서 새로 받으세요. 학습 기록은 계정에 저장되어 다른 기기에서도 이어서 볼 수 있어요.'}));
-    setTimeout(()=>nameIn.focus(), 30);
+    function render(msgText){
+      box.textContent = '';
+      box.appendChild(el('h1', {text:'📘 '+C.title}));
+      box.appendChild(el('p', {class:'sub', text:C.subtitle}));
+      const seg = el('div', {class:'seg'});
+      [['login','로그인'],['signup','계정 만들기']].forEach(([m,t])=>{ const b = el('button', {type:'button', text:t, class: mode===m?'on':''}); b.onclick = ()=>{ mode=m; render(''); }; seg.appendChild(b); });
+      box.appendChild(seg);
+      const form = el('form', {autocomplete:'on'}); box.appendChild(form);
+      form.appendChild(el('label', {for:'au-name', text: mode==='signup' ? '아이디 (영어 소문자·숫자, 3~20자)' : '아이디'}));
+      const nameIn = el('input', {type:'text', id:'au-name', maxlength:'20', placeholder: mode==='signup' ? '예: sejong2' : '', autocomplete:'username', autocapitalize:'none', autocorrect:'off', spellcheck:'false'}); form.appendChild(nameIn);
+      form.appendChild(el('label', {for:'au-pw', text:'비밀번호'}));
+      const pwIn = el('input', {type:'password', id:'au-pw', placeholder: mode==='signup' ? C.minPassword+'자 이상' : '', autocomplete: mode==='signup' ? 'new-password' : 'current-password'}); form.appendChild(pwIn);
+      let pw2In = null, codeIn = null;
+      if(mode==='signup'){
+        form.appendChild(el('label', {for:'au-pw2', text:'비밀번호 확인'})); pw2In = el('input', {type:'password', id:'au-pw2', autocomplete:'new-password'}); form.appendChild(pw2In);
+        form.appendChild(el('label', {for:'au-code', text:'입장 코드 (선생님이 알려 준 코드)'})); codeIn = el('input', {type:'text', id:'au-code', autocomplete:'off', autocapitalize:'none', autocorrect:'off', spellcheck:'false'}); form.appendChild(codeIn);
+      }
+      const remLabel = el('label', {class:'rem'}); const rem = el('input', {type:'checkbox', id:'au-rem'}); rem.checked = true; remLabel.appendChild(rem); remLabel.appendChild(document.createTextNode('이 기기에서 로그인 유지')); form.appendChild(remLabel);
+      const go = el('button', {type:'submit', class:'go', text: mode==='signup' ? '계정 만들고 시작하기' : '로그인'}); form.appendChild(go);
+      const msg = el('div', {class:'msg', role:'alert', text: msgText || ''}); form.appendChild(msg);
+      form.onsubmit = async ev => {
+        ev.preventDefault();
+        if(!nameIn.value.trim() || !pwIn.value){ msg.textContent = '아이디와 비밀번호를 입력해 주세요.'; return; }
+        if(mode==='signup' && !codeIn.value.trim()){ msg.textContent = '입장 코드를 입력해 주세요.'; return; }
+        go.disabled = true; const label = go.textContent; go.textContent = '확인 중…'; msg.textContent = '';
+        remember = rem.checked;
+        let err = '';
+        try{
+          if(mode==='signup'){ err = await signUp(nameIn.value, pwIn.value, pw2In.value); if(!err){ const e2 = await redeem(codeIn.value); if(e2){ root.remove(); document.body.classList.remove('locked'); onOk(e2); return; } } }
+          else err = await signIn(nameIn.value, pwIn.value);
+        }catch(e){ err = '인터넷 연결을 확인해 주세요.'; }
+        if(err){ msg.textContent = err; go.disabled = false; go.textContent = label; return; }
+        root.remove(); document.body.classList.remove('locked'); onOk();
+      };
+      box.appendChild(el('p', {class:'note', text: mode==='signup' ? '처음이면 여기서 직접 계정을 만들어요. 이메일은 필요 없어요. 비밀번호는 잊으면 찾을 수 없으니 꼭 기억해 두세요.' : '학습 기록은 계정에 저장되어 다른 기기에서도 같은 아이디로 로그인하면 이어서 볼 수 있어요.'}));
+      setTimeout(()=>nameIn.focus(), 30);
+    }
+    render(note);
+  }
+  function showCode(boot, note){
+    const r = showLoading('입장 코드를 입력해 주세요.');
+    const form = el('form'); const inp = el('input', {type:'text', id:'au-code', placeholder:'선생님이 알려 준 코드', autocomplete:'off', autocapitalize:'none', autocorrect:'off', spellcheck:'false'});
+    const go = el('button', {type:'submit', class:'go', text:'확인'}); const msg = el('div', {class:'msg', role:'alert', text: note||''});
+    form.appendChild(inp); form.appendChild(go); form.appendChild(msg);
+    form.onsubmit = async ev => { ev.preventDefault(); go.disabled = true; msg.textContent=''; let e = ''; try{ e = await redeem(inp.value); }catch(x){ e = '인터넷 연결을 확인해 주세요.'; } if(e){ msg.textContent = e; go.disabled = false; return; } start(boot); };
+    r.firstChild.appendChild(form);
+    const o = el('button', {type:'button', class:'link', text:'로그아웃'}); o.onclick = () => logout(); r.firstChild.appendChild(o);
+    setTimeout(()=>inp.focus(), 30);
   }
   function showLoading(t){ css(); document.body.classList.add('locked'); let r = document.getElementById('auth'); if(!r){ r = el('div', {id:'auth'}); r.appendChild(el('div', {class:'box'})); document.body.appendChild(r); } const b = r.firstChild; b.textContent=''; b.appendChild(el('h1', {text:'📘 '+C.title})); b.appendChild(el('p', {class:'sub', text:t})); return r; }
   function hideLoading(){ const r = document.getElementById('auth'); if(r) r.remove(); document.body.classList.remove('locked'); }
@@ -296,13 +345,12 @@ const AUTH = (function(){
     const b = el('button', {type:'button', text:'로그아웃'}); b.onclick = () => logout(); w.appendChild(b);
     wrap.appendChild(w); css();
   }
-  async function start(boot){
+  async function start(boot, note){
     showLoading('불러오는 중…');
-    let ok = false; try{ ok = await loadContent(); }catch(e){}
-    if(!ok){
-      if(sess){ const r = showLoading('내용을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.'); const b = el('button', {type:'button', class:'go', text:'다시 시도'}); b.onclick = () => start(boot); r.firstChild.appendChild(b); const o = el('button', {type:'button', class:'link', text:'로그아웃'}); o.onclick = () => logout(); r.firstChild.appendChild(o); return; }
-      hideLoading(); showLogin(()=>start(boot), '세션이 끝났어요. 다시 로그인해 주세요.'); return;
-    }
+    let st = 'fail'; try{ st = await loadContent(); }catch(e){}
+    if(st==='nocode'){ showCode(boot, note); return; }
+    if(st==='expired'){ hideLoading(); showLogin(b=>start(boot,b), '로그인이 끝났어요. 다시 로그인해 주세요.'); return; }
+    if(st!=='ok'){ const r = showLoading('내용을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.'); const b = el('button', {type:'button', class:'go', text:'다시 시도'}); b.onclick = () => start(boot); r.firstChild.appendChild(b); const o = el('button', {type:'button', class:'link', text:'로그아웃'}); o.onclick = () => logout(); r.firstChild.appendChild(o); return; }
     await pullProgress();
     hideLoading(); mountWho(); boot();
   }
@@ -311,8 +359,9 @@ const AUTH = (function(){
     storageKey(base){ return base + '::' + uid; },
     queuePush(j){ queuePush(j); },
     gate(boot){
-      if(loadSess()){ uid = sess.user && sess.user.id; if(!uid){ clearSess(); showLogin(()=>start(boot)); return; } start(boot); }
-      else showLogin(()=>start(boot));
+      const go = n => start(boot, n);
+      if(loadSess()){ uid = sess.user && sess.user.id; if(!uid){ clearSess(); showLogin(go); return; } start(boot); }
+      else showLogin(go);
     }
   };
 })();
