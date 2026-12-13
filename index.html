@@ -255,6 +255,7 @@ const AUTH = (function(){
       '#auth .link{background:none;border:0;color:var(--pr);font:inherit;font-size:.82rem;cursor:pointer;padding:6px 0;text-decoration:underline}',
       '.top .who{margin-left:auto;display:flex;align-items:center;gap:6px;font-weight:600;font-size:.8rem;flex-shrink:0;white-space:nowrap}',
       '.top .who #sync{font-weight:400;color:var(--mu);font-size:.72rem}',
+      '@media(max-width:520px){.top .who #sync{display:none}.top .who{gap:4px}}',
       '.top .who button{border:1px solid var(--bd);background:#fff;border-radius:99px;padding:4px 9px;font:inherit;font-size:.76rem;cursor:pointer}'
     ].join('\n'); document.head.appendChild(s);
   }
