@@ -149,15 +149,18 @@ const AUTH = (function(){
   const ls = mk(LSt), ss = mk(SSt);
   let sess = null, remember = true, uid = null, syncTimer = null, pushing = false;
 
-  const toEmail = id => String(id||'').trim().toLowerCase() + '@' + C.domain;
-  const fromEmail = em => String(em||'').split('@')[0];
+  const normName = n => String(n||'').normalize('NFC').replace(/\s+/g,'').toLowerCase();
+  const hex = s => Array.from(new TextEncoder().encode(s)).map(b=>b.toString(16).padStart(2,'0')).join('');
+  const toEmail = name => 'n' + hex(normName(name)) + '@' + C.domain;
+  const NAME_RE = /^[0-9A-Za-z가-힣ㄱ-ㅎㅏ-ㅣ_.-]{1,10}$/;
+  const dispName = () => { const u = sess && sess.user; return (u && u.user_metadata && u.user_metadata.name) || '학생'; };
   function saveSess(){ const j = JSON.stringify(sess); if(remember){ ls.set(SESS_KEY, j); ss.del(SESS_KEY); } else { ss.set(SESS_KEY, j); ls.del(SESS_KEY); } }
   function clearSess(){ ls.del(SESS_KEY); ss.del(SESS_KEY); sess = null; }
   function loadSess(){ let j = ss.get(SESS_KEY); if(j){ remember = false; } else { j = ls.get(SESS_KEY); remember = true; } try{ sess = j ? JSON.parse(j) : null; }catch(e){ sess = null; } return !!sess; }
   function errMsg(code, body){
     const m = String((body && (body.msg || body.error_description || body.message)) || '');
-    if(/invalid login|invalid_credentials/i.test(m + (body&&body.error_code||''))) return '아이디 또는 비밀번호가 맞지 않아요.';
-    if(/already registered|already been registered|user_already_exists/i.test(m + (body&&body.error_code||''))) return '이미 있는 아이디예요. 다른 아이디로 해 보세요.';
+    if(/invalid login|invalid_credentials/i.test(m + (body&&body.error_code||''))) return '이름 또는 비밀번호가 맞지 않아요.';
+    if(/already registered|already been registered|user_already_exists/i.test(m + (body&&body.error_code||''))) return '이미 있는 이름이에요. 동명이인이면 이름 뒤에 숫자를 붙여 주세요. (예: 김민수2)';
     if(/too_many_attempts/i.test(m)) return '입장 코드를 너무 많이 틀렸어요. 선생님께 문의해 주세요.';
     if(/rate limit|too many/i.test(m)) return '시도가 너무 많아요. 잠시 뒤에 다시 해 주세요.';
     if(/same password|different from the old/i.test(m)) return '지금 비밀번호와 다른 비밀번호로 해 주세요.';
@@ -188,28 +191,22 @@ const AUTH = (function(){
     if(!r.ok) return errMsg(r.status, r.body);
     adopt(r.body); return '';
   }
-  const ID_RE = /^[a-z0-9._-]{3,20}$/;
-  async function signUp(id, pw, pw2){
-    id = String(id||'').trim().toLowerCase();
-    if(!ID_RE.test(id)) return '아이디는 영어 소문자·숫자·( . _ - )로 3~20자여야 해요.';
+  async function signUp(name, pw, pw2){
+    name = String(name||'').normalize('NFC').trim().replace(/\s+/g,'');
+    if(!NAME_RE.test(name)) return '이름은 공백 없이 10글자 이하(한글·영어·숫자)로 적어 주세요.';
     if(String(pw).length < C.minPassword) return '비밀번호는 '+C.minPassword+'자 이상으로 해 주세요.';
     if(pw !== pw2) return '비밀번호 확인이 달라요.';
-    const r = await api('/auth/v1/signup', { method:'POST', body: JSON.stringify({ email: toEmail(id), password: pw }) }, false);
+    const r = await api('/auth/v1/signup', { method:'POST', body: JSON.stringify({ email: toEmail(name), password: pw, data: { name } }) }, false);
     if(!r.ok) return errMsg(r.status, r.body);
     if(!r.body || !r.body.access_token) return '가입은 됐지만 바로 로그인되지 않았어요. 선생님께 알려 주세요.';
     adopt(r.body); return '';
-  }
-  async function redeem(code){
-    const r = await api('/rest/v1/rpc/redeem_code', { method:'POST', body: JSON.stringify({ c: String(code||'') }) });
-    if(!r.ok) return errMsg(r.status, r.body);
-    return r.body === true ? '' : '입장 코드가 맞지 않아요. 다시 확인해 주세요.';
   }
   /* ----- 내용(교재 데이터) : 로그인한 사람에게만 내려옴 ----- */
   async function loadContent(){
     const r = await api('/rest/v1/app_content?select=name,body&order=name.asc');
     if(r.status===401){ clearSess(); return 'expired'; }
     if(!r.ok || !Array.isArray(r.body)) return 'fail';
-    if(r.body.length < 3) return 'nocode';
+    if(r.body.length < 3) return 'fail';
     const order = ['data_lessons.js','data_quiz.js','data_sheet.js'];
     const code = order.map(n => (r.body.find(x=>x.name===n)||{}).body || '').join('\n');
     const s = document.createElement('script'); s.textContent = code; document.head.appendChild(s); s.remove();
@@ -294,65 +291,58 @@ const AUTH = (function(){
       [['login','로그인'],['signup','계정 만들기']].forEach(([m,t])=>{ const b = el('button', {type:'button', text:t, class: mode===m?'on':''}); b.onclick = ()=>{ mode=m; render(''); }; seg.appendChild(b); });
       box.appendChild(seg);
       const form = el('form', {autocomplete:'on'}); box.appendChild(form);
-      form.appendChild(el('label', {for:'au-name', text: mode==='signup' ? '아이디 (영어 소문자·숫자, 3~20자)' : '아이디'}));
-      const nameIn = el('input', {type:'text', id:'au-name', maxlength:'20', placeholder: mode==='signup' ? '예: sejong2' : '', autocomplete:'username', autocapitalize:'none', autocorrect:'off', spellcheck:'false'}); form.appendChild(nameIn);
+      form.appendChild(el('label', {for:'au-name', text: mode==='signup' ? '이름 (공백 없이 10글자 이하)' : '이름'}));
+      const nameIn = el('input', {type:'text', id:'au-name', maxlength:'10', placeholder: mode==='signup' ? '예: 김민수' : '', autocomplete:'username', autocapitalize:'none', autocorrect:'off', spellcheck:'false'}); form.appendChild(nameIn);
       form.appendChild(el('label', {for:'au-pw', text:'비밀번호'}));
       const pwIn = el('input', {type:'password', id:'au-pw', placeholder: mode==='signup' ? C.minPassword+'자 이상' : '', autocomplete: mode==='signup' ? 'new-password' : 'current-password'}); form.appendChild(pwIn);
-      let pw2In = null, codeIn = null;
-      if(mode==='signup'){
-        form.appendChild(el('label', {for:'au-pw2', text:'비밀번호 확인'})); pw2In = el('input', {type:'password', id:'au-pw2', autocomplete:'new-password'}); form.appendChild(pw2In);
-        form.appendChild(el('label', {for:'au-code', text:'입장 코드 (선생님이 알려 준 코드)'})); codeIn = el('input', {type:'text', id:'au-code', autocomplete:'off', autocapitalize:'none', autocorrect:'off', spellcheck:'false'}); form.appendChild(codeIn);
-      }
+      let pw2In = null;
+      if(mode==='signup'){ form.appendChild(el('label', {for:'au-pw2', text:'비밀번호 확인'})); pw2In = el('input', {type:'password', id:'au-pw2', autocomplete:'new-password'}); form.appendChild(pw2In); }
       const remLabel = el('label', {class:'rem'}); const rem = el('input', {type:'checkbox', id:'au-rem'}); rem.checked = true; remLabel.appendChild(rem); remLabel.appendChild(document.createTextNode('이 기기에서 로그인 유지')); form.appendChild(remLabel);
       const go = el('button', {type:'submit', class:'go', text: mode==='signup' ? '계정 만들고 시작하기' : '로그인'}); form.appendChild(go);
       const msg = el('div', {class:'msg', role:'alert', text: msgText || ''}); form.appendChild(msg);
       form.onsubmit = async ev => {
         ev.preventDefault();
-        if(!nameIn.value.trim() || !pwIn.value){ msg.textContent = '아이디와 비밀번호를 입력해 주세요.'; return; }
-        if(mode==='signup' && !codeIn.value.trim()){ msg.textContent = '입장 코드를 입력해 주세요.'; return; }
+        if(!nameIn.value.trim() || !pwIn.value){ msg.textContent = '이름과 비밀번호를 입력해 주세요.'; return; }
         go.disabled = true; const label = go.textContent; go.textContent = '확인 중…'; msg.textContent = '';
         remember = rem.checked;
         let err = '';
-        try{
-          if(mode==='signup'){ err = await signUp(nameIn.value, pwIn.value, pw2In.value); if(!err){ const e2 = await redeem(codeIn.value); if(e2){ root.remove(); document.body.classList.remove('locked'); onOk(e2); return; } } }
-          else err = await signIn(nameIn.value, pwIn.value);
-        }catch(e){ err = '인터넷 연결을 확인해 주세요.'; }
+        try{ err = mode==='signup' ? await signUp(nameIn.value, pwIn.value, pw2In.value) : await signIn(nameIn.value, pwIn.value); }
+        catch(e){ err = '인터넷 연결을 확인해 주세요.'; }
         if(err){ msg.textContent = err; go.disabled = false; go.textContent = label; return; }
         root.remove(); document.body.classList.remove('locked'); onOk();
       };
-      box.appendChild(el('p', {class:'note', text: mode==='signup' ? '처음이면 여기서 직접 계정을 만들어요. 이메일은 필요 없어요. 비밀번호는 잊으면 찾을 수 없으니 꼭 기억해 두세요.' : '학습 기록은 계정에 저장되어 다른 기기에서도 같은 아이디로 로그인하면 이어서 볼 수 있어요.'}));
+      box.appendChild(el('p', {class:'note', text: mode==='signup' ? '처음이면 여기서 직접 계정을 만들어요. 이메일은 필요 없어요. 동명이인이면 이름 뒤에 숫자를 붙여요. 비밀번호는 잊으면 찾을 수 없으니 꼭 기억해 두세요.' : '학습 기록은 계정에 저장되어 다른 기기에서도 같은 이름으로 로그인하면 이어서 볼 수 있어요.'}));
       setTimeout(()=>nameIn.focus(), 30);
     }
     render(note);
   }
-  function showCode(boot, note){
-    const r = showLoading('입장 코드를 입력해 주세요.');
-    const form = el('form'); const inp = el('input', {type:'text', id:'au-code', placeholder:'선생님이 알려 준 코드', autocomplete:'off', autocapitalize:'none', autocorrect:'off', spellcheck:'false'});
-    const go = el('button', {type:'submit', class:'go', text:'확인'}); const msg = el('div', {class:'msg', role:'alert', text: note||''});
-    form.appendChild(inp); form.appendChild(go); form.appendChild(msg);
-    form.onsubmit = async ev => { ev.preventDefault(); go.disabled = true; msg.textContent=''; let e = ''; try{ e = await redeem(inp.value); }catch(x){ e = '인터넷 연결을 확인해 주세요.'; } if(e){ msg.textContent = e; go.disabled = false; return; } start(boot); };
-    r.firstChild.appendChild(form);
-    const o = el('button', {type:'button', class:'link', text:'로그아웃'}); o.onclick = () => logout(); r.firstChild.appendChild(o);
-    setTimeout(()=>inp.focus(), 30);
-  }
   function showLoading(t){ css(); document.body.classList.add('locked'); let r = document.getElementById('auth'); if(!r){ r = el('div', {id:'auth'}); r.appendChild(el('div', {class:'box'})); document.body.appendChild(r); } const b = r.firstChild; b.textContent=''; b.appendChild(el('h1', {text:'📘 '+C.title})); b.appendChild(el('p', {class:'sub', text:t})); return r; }
   function hideLoading(){ const r = document.getElementById('auth'); if(r) r.remove(); document.body.classList.remove('locked'); }
+  let teacherUI = null, booted = false;
   function mountWho(){
     const wrap = document.querySelector('header.top > div'); if(!wrap || document.getElementById('who')) return;
-    const w = el('span', {class:'who', id:'who'}); w.appendChild(document.createTextNode('👤 '+fromEmail(sess.user && sess.user.email)));
+    const w = el('span', {class:'who', id:'who'}); w.appendChild(document.createTextNode('👤 '+dispName()));
     w.appendChild(el('span', {id:'sync', text:'☁ 저장됨'}));
-    const pb = el('button', {type:'button', text:'🔑', title:'비밀번호 변경', 'aria-label':'비밀번호 변경'}); pb.onclick = async () => { const p = prompt('새 비밀번호를 입력해 주세요. ('+C.minPassword+'자 이상)'); if(p===null) return; const e = await changePassword(p); alert(e || '비밀번호를 바꿨어요.'); }; w.appendChild(pb);
+    if(teacherUI){ const tb = el('button', {type:'button', text:'📊 현황', title:'학생 현황으로 돌아가기'}); tb.onclick = () => teacherUI.open(); w.appendChild(tb); }
+    const pb = el('button', {type:'button', text:'🔑', title:'비밀번호 변경', 'aria-label':'비밀번호 변경'}); pb.onclick = changePwUI; w.appendChild(pb);
     const b = el('button', {type:'button', text:'로그아웃'}); b.onclick = () => logout(); w.appendChild(b);
     wrap.appendChild(w); css();
   }
+  async function changePwUI(){ const p = prompt('새 비밀번호를 입력해 주세요. ('+C.minPassword+'자 이상)'); if(p===null) return; const e = await changePassword(p); alert(e || '비밀번호를 바꿨어요.'); }
+  async function checkTeacher(){ try{ const r = await api('/rest/v1/rpc/is_teacher', { method:'POST', body:'{}' }); return r.ok && r.body === true; }catch(e){ return false; } }
   async function start(boot, note){
     showLoading('불러오는 중…');
     let st = 'fail'; try{ st = await loadContent(); }catch(e){}
-    if(st==='nocode'){ showCode(boot, note); return; }
     if(st==='expired'){ hideLoading(); showLogin(b=>start(boot,b), '로그인이 끝났어요. 다시 로그인해 주세요.'); return; }
     if(st!=='ok'){ const r = showLoading('내용을 불러오지 못했어요. 인터넷 연결을 확인해 주세요.'); const b = el('button', {type:'button', class:'go', text:'다시 시도'}); b.onclick = () => start(boot); r.firstChild.appendChild(b); const o = el('button', {type:'button', class:'link', text:'로그아웃'}); o.onclick = () => logout(); r.firstChild.appendChild(o); return; }
+    const teacher = await checkTeacher();
+    if(teacher){
+      hideLoading();
+      teacherUI = TEACHER.show({ api: (p,o)=>api(p,o), onLogout: logout, onPw: changePwUI, onApp: async ()=>{ if(!booted){ booted = true; await pullProgress(); mountWho(); boot(); } else { const t = document.getElementById('teacher'); if(t) t.style.display = 'none'; } } });
+      return;
+    }
     await pullProgress();
-    hideLoading(); mountWho(); boot();
+    hideLoading(); booted = true; mountWho(); boot();
   }
   return {
     logout, changePassword,
@@ -364,6 +354,134 @@ const AUTH = (function(){
       else showLogin(go);
     }
   };
+})();
+
+/* ===== 선생님 화면: 학생 학습 현황 (읽기 전용) ===== */
+const TEACHER = (function(){
+  const esc = s => String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const plain = h => String(h||'').replace(/<[^>]+>/g,'').replace(/==/g,'');
+  const pad = n => String(n).padStart(2,'0');
+  const todayStr = () => { const d = new Date(); return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate()); };
+  function ago(iso){
+    if(!iso) return '기록 없음'; const t = new Date(iso).getTime(); const m = Math.round((Date.now()-t)/60000);
+    if(m < 1) return '방금'; if(m < 60) return m+'분 전'; const h = Math.round(m/60); if(h < 24) return h+'시간 전';
+    const d = Math.round(h/24); return d+'일 전';
+  }
+  function calc(row){
+    const S = (row && row.data) || {}; const q = S.q||{}, cards = S.cards||{}, done = S.done||{}, days = S.days||{};
+    let r=0, w=0; Object.values(q).forEach(x=>{ r += x.r||0; w += x.w||0; });
+    const doneN = LESSONS.filter(l=>done[l.id]).length;
+    const mast = CARDS.filter(c=>cards[c.id] && cards[c.id].b>=4).length;
+    const seen = CARDS.filter(c=>cards[c.id] && cards[c.id].n>0).length;
+    const exams = (S.exams||[]);
+    const t = todayStr(); const td = days[t] || {};
+    const lastDay = Object.keys(days).sort().pop() || '';
+    return { S, r, w, t:r+w, acc:(r+w)?r/(r+w):null, doneN, mast, seen, exams, wrong:(S.wrong||[]).length, today:(td.cards||0)+(td.qs||0)+(td.lessons||0), lastDay };
+  }
+  function lessonAcc(S, lid){ let r=0,w=0; QS.filter(q=>q.l===lid).forEach(q=>{ const x=(S.q||{})[q.id]; if(x){ r+=x.r||0; w+=x.w||0; } }); return {r,w,t:r+w,acc:(r+w)?r/(r+w):null}; }
+  const pct = x => x==null ? '-' : Math.round(x*100)+'%';
+  const col = p => p==null ? '#cbd5e1' : p>=0.8 ? '#16a34a' : p>=0.6 ? '#f59e0b' : '#ef4444';
+
+  function css(){
+    if(document.getElementById('tcss')) return;
+    const s = document.createElement('style'); s.id = 'tcss'; s.textContent = [
+      '#teacher{position:fixed;inset:0;z-index:90;background:#f4f6fb;overflow:auto;padding:14px 12px 40px}',
+      '#teacher .wrap{max-width:980px;margin:0 auto}',
+      '#teacher h1{font-size:1.25rem;margin:4px 0 2px}#teacher h2{font-size:1.02rem;margin:0 0 8px}',
+      '#teacher .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}',
+      '#teacher .bar .sp{flex:1}',
+      '#teacher button.tb{border:1px solid var(--bd);background:#fff;border-radius:99px;padding:7px 13px;font:inherit;font-size:.85rem;cursor:pointer;font-weight:600}',
+      '#teacher button.tb.pr{background:var(--pr);color:#fff;border-color:var(--pr)}',
+      '#teacher .box{background:#fff;border:1px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:12px}',
+      '#teacher .sum{display:flex;gap:10px;flex-wrap:wrap}#teacher .sum div{flex:1;min-width:110px;background:#fff;border:1px solid var(--bd);border-radius:12px;padding:10px 12px}',
+      '#teacher .sum b{display:block;font-size:1.3rem}#teacher .sum span{font-size:.78rem;color:var(--mu)}',
+      '#teacher .tw{overflow-x:auto}#teacher table{border-collapse:collapse;width:100%;min-width:640px;font-size:.88rem}',
+      '#teacher th,#teacher td{padding:9px 8px;border-bottom:1px solid #eef2f7;text-align:center;white-space:nowrap}',
+      '#teacher th{font-size:.76rem;color:var(--mu);font-weight:700;background:#f8fafc;cursor:pointer}',
+      '#teacher td.nm{text-align:left;font-weight:700}#teacher tr.row{cursor:pointer}#teacher tr.row:hover{background:#f8fafc}',
+      '#teacher .mut{color:var(--mu);font-size:.8rem}',
+      '#teacher .pb{display:inline-block;width:70px;height:8px;background:#e5e7eb;border-radius:99px;vertical-align:middle;overflow:hidden;margin-right:6px}#teacher .pb i{display:block;height:100%}',
+      '#teacher .lr{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;font-size:.88rem}#teacher .lr .t{flex:1}#teacher .lr .pb{width:110px}',
+      '#teacher .wr{padding:8px 0;border-bottom:1px solid #f1f5f9;font-size:.86rem}#teacher .wr small{color:var(--mu)}',
+      '#teacher .es{background:#f8fafc;border-radius:10px;padding:10px;margin:6px 0;font-size:.86rem;white-space:pre-wrap}',
+      '#teacher .tag{display:inline-block;background:#eef2ff;color:#3730a3;border-radius:99px;padding:2px 8px;font-size:.74rem;margin:2px 3px 0 0}',
+      '#teacher .ok{color:#16a34a;font-weight:700}#teacher .bad{color:#dc2626;font-weight:700}'
+    ].join('\n'); document.head.appendChild(s);
+  }
+
+  async function load(api){
+    const [p, g] = await Promise.all([
+      api('/rest/v1/profiles?select=user_id,name,created_at&order=created_at.asc'),
+      api('/rest/v1/progress?select=user_id,data,updated_at')
+    ]);
+    if(!p.ok || !g.ok) throw new Error('load');
+    const map = {}; (g.body||[]).forEach(x=>{ map[x.user_id] = x; });
+    return (p.body||[]).filter(x=>x.user_id).map(x=>({ id:x.user_id, name:x.name, created:x.created_at, row: map[x.user_id]||null }));
+  }
+
+  function show(opt){
+    css();
+    let root = document.getElementById('teacher'); if(root) root.remove();
+    root = document.createElement('div'); root.id = 'teacher'; document.body.appendChild(root);
+    let students = [], sortKey = 'recent', view = null, err = '', loading = true;
+    const nL = LESSONS.length, nC = CARDS.length;
+
+    function bar(extra){
+      return '<div class="bar"><div><h1>👩‍🏫 학생 학습 현황</h1><div class="mut">구리고 2-2 중간고사 · 화법과 언어</div></div><div class="sp"></div>'+(extra||'')+
+        '<button class="tb" data-t="refresh">🔄 새로고침</button><button class="tb" data-t="app">📘 학생 화면 보기</button><button class="tb" data-t="pw">🔑</button><button class="tb" data-t="logout">로그아웃</button></div>';
+    }
+    function listView(){
+      const rows = students.map(s=>Object.assign({s}, calc(s.row)));
+      const sorters = {
+        recent: (a,b)=> (b.s.row?new Date(b.s.row.updated_at):0) - (a.s.row?new Date(a.s.row.updated_at):0),
+        name: (a,b)=> a.s.name.localeCompare(b.s.name,'ko'),
+        done: (a,b)=> b.doneN - a.doneN, mast:(a,b)=> b.mast - a.mast, t:(a,b)=> b.t - a.t,
+        acc: (a,b)=> (a.acc==null?2:a.acc) - (b.acc==null?2:b.acc), wrong:(a,b)=> b.wrong - a.wrong
+      };
+      rows.sort(sorters[sortKey]||sorters.recent);
+      const active = rows.filter(r=>r.today>0).length;
+      const th = (k,t)=>'<th data-sort="'+k+'">'+t+(sortKey===k?' ▾':'')+'</th>';
+      return bar()+
+        '<div class="sum"><div><b>'+students.length+'</b><span>가입한 학생</span></div><div><b>'+active+'</b><span>오늘 학습한 학생</span></div><div><b>'+rows.filter(r=>r.s.row).length+'</b><span>기록이 있는 학생</span></div></div>'+
+        '<div class="box" style="margin-top:12px"><h2>학생별 현황 <span class="mut">(줄을 누르면 자세히)</span></h2>'+(err?'<p class="bad">'+esc(err)+'</p>':'')+
+        (loading?'<p class="mut">불러오는 중…</p>':'')+
+        '<div class="tw"><table><thead><tr>'+th('name','이름')+th('recent','최근 학습')+th('done','개념 (/'+nL+')')+th('mast','카드 정복 (/'+nC+')')+th('t','푼 문제')+th('acc','정답률')+th('wrong','오답노트')+'<th>모의고사</th></tr></thead><tbody>'+
+        (rows.length ? rows.map(r=>{
+          const ex = r.exams[r.exams.length-1];
+          return '<tr class="row" data-id="'+esc(r.s.id)+'"><td class="nm">'+esc(r.s.name)+'</td><td>'+(r.s.row?ago(r.s.row.updated_at):'<span class="mut">아직 없음</span>')+'</td><td>'+r.doneN+'</td><td>'+r.mast+'</td><td>'+r.t+'</td>'+
+            '<td><span class="pb"><i style="width:'+(r.acc==null?0:Math.round(r.acc*100))+'%;background:'+col(r.acc)+'"></i></span>'+pct(r.acc)+'</td><td>'+r.wrong+'</td><td>'+(ex?esc(ex.ok+'/'+ex.n):'-')+'</td></tr>';
+        }).join('') : '<tr><td colspan="8" class="mut" style="padding:20px">아직 가입한 학생이 없어요.</td></tr>')+
+        '</tbody></table></div></div>';
+    }
+    function detailView(s){
+      const c = calc(s.row), S = c.S;
+      const qmap = {}; QS.forEach(q=>qmap[q.id]=q); const lmap = {}; LESSONS.forEach(l=>lmap[l.id]=l);
+      const days = Object.keys(S.days||{}).sort().reverse().slice(0,14);
+      const wrongs = (S.wrong||[]).map(id=>qmap[id]).filter(Boolean);
+      return bar('<button class="tb pr" data-t="back">← 목록</button>')+
+        '<div class="box"><h2>'+esc(s.name)+'</h2><div class="mut">가입 '+esc(String(s.created||'').slice(0,10))+' · 최근 학습 '+(s.row?ago(s.row.updated_at):'없음')+' · 시험일 '+esc(S.exam||'미설정')+'</div>'+
+        '<div class="sum" style="margin-top:10px"><div><b>'+c.doneN+'/'+nL+'</b><span>읽은 개념</span></div><div><b>'+c.mast+'/'+nC+'</b><span>정복한 카드</span></div><div><b>'+c.t+'</b><span>푼 문제 (정답 '+c.r+')</span></div><div><b style="color:'+col(c.acc)+'">'+pct(c.acc)+'</b><span>정답률</span></div><div><b>'+c.wrong+'</b><span>오답노트</span></div></div></div>'+
+        '<div class="box"><h2>레슨별 진행</h2>'+LESSONS.map(l=>{ const a = lessonAcc(S, l.id); return '<div class="lr"><span>'+(S.done&&S.done[l.id]?'<span class="ok">✔</span>':'<span class="mut">○</span>')+'</span><span class="t">'+esc(l.icon+' '+l.title)+'</span><span class="pb"><i style="width:'+(a.acc==null?0:Math.round(a.acc*100))+'%;background:'+col(a.acc)+'"></i></span><b style="width:90px;text-align:right">'+(a.t?pct(a.acc)+' ('+a.r+'/'+a.t+')':'-')+'</b></div>'; }).join('')+'</div>'+
+        '<div class="box"><h2>모의고사 결과</h2>'+(c.exams.length?c.exams.slice().reverse().map(e=>'<div class="lr"><span class="t">'+esc(e.d)+'</span><b>'+esc(e.ok+'/'+e.n)+' ('+Math.round(e.ok/e.n*100)+'%)</b></div>').join(''):'<p class="mut">아직 없어요.</p>')+'</div>'+
+        '<div class="box"><h2>최근 14일 학습</h2>'+(days.length?days.map(d=>{ const x = S.days[d]; return '<div class="lr"><span class="t">'+esc(d)+'</span><span class="mut">개념 '+(x.lessons||0)+' · 카드 '+(x.cards||0)+' · 문제 '+(x.qs||0)+' (정답 '+(x.right||0)+')</span></div>'; }).join(''):'<p class="mut">기록이 없어요.</p>')+'</div>'+
+        '<div class="box"><h2>오답노트 ('+wrongs.length+')</h2>'+(wrongs.length?wrongs.map(q=>{ const x = (S.q||{})[q.id]||{}; return '<div class="wr"><span class="tag">'+esc((lmap[q.l]||{}).title||q.l)+'</span> <small>맞춘 '+(x.r||0)+' · 틀린 '+(x.w||0)+'</small><div>'+esc(plain(q.stem))+'</div></div>'; }).join(''):'<p class="mut">없어요.</p>')+'</div>'+
+        '<div class="box"><h2>서술형 연습</h2>'+ESSAYS.map((e,i)=>{ const st = (S.essay||{})[e.id]||{}; return '<div style="margin-bottom:12px"><b>'+(i+1)+'. '+esc(e.q)+'</b>'+(st.text?'<div class="es">'+esc(st.text)+'</div>':'<div class="mut">아직 쓰지 않았어요.</div>')+((st.k&&st.k.length)?'<div class="mut">체크한 핵심어: '+st.k.map(esc).join(', ')+'</div>':'')+'</div>'; }).join('')+'</div>';
+    }
+    function render(){ root.innerHTML = '<div class="wrap">'+(view ? detailView(students.find(x=>x.id===view)||{name:'?',row:null}) : listView())+'</div>'; }
+    async function refresh(){ loading = true; err = ''; render(); try{ students = await load(opt.api); }catch(e){ err = '불러오지 못했어요. 인터넷 연결을 확인해 주세요.'; } loading = false; render(); }
+    root.addEventListener('click', ev=>{
+      const t = ev.target.closest('[data-t]'); const so = ev.target.closest('[data-sort]'); const rw = ev.target.closest('tr.row');
+      if(so){ sortKey = so.dataset.sort; render(); return; }
+      if(rw){ view = rw.dataset.id; render(); root.scrollTop = 0; return; }
+      if(!t) return; const a = t.dataset.t;
+      if(a==='refresh') refresh(); else if(a==='back'){ view = null; render(); }
+      else if(a==='app'){ root.style.display = 'none'; opt.onApp(); }
+      else if(a==='pw') opt.onPw(); else if(a==='logout') opt.onLogout();
+    });
+    refresh();
+    return { open(){ root.style.display = ''; refresh(); } };
+  }
+  return { show };
 })();
 function __bootApp(){
 /* ===== 앱 로직 ===== */
