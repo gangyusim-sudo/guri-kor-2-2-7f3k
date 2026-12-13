@@ -388,8 +388,8 @@ const TEACHER = (function(){
       '#teacher{position:fixed;inset:0;z-index:90;background:#f4f6fb;overflow:auto;padding:14px 12px 40px}',
       '#teacher .wrap{max-width:980px;margin:0 auto}',
       '#teacher h1{font-size:1.25rem;margin:4px 0 2px}#teacher h2{font-size:1.02rem;margin:0 0 8px}',
-      '#teacher .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}',
-      '#teacher .bar .sp{flex:1}',
+      '#teacher .tbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}',
+      '#teacher .tbar .sp{flex:1}',
       '#teacher button.tb{border:1px solid var(--bd);background:#fff;border-radius:99px;padding:7px 13px;font:inherit;font-size:.85rem;cursor:pointer;font-weight:600}',
       '#teacher button.tb.pr{background:var(--pr);color:#fff;border-color:var(--pr)}',
       '#teacher .box{background:#fff;border:1px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:12px}',
@@ -410,13 +410,15 @@ const TEACHER = (function(){
   }
 
   async function load(api){
-    const [p, g] = await Promise.all([
+    const [p, g, tt] = await Promise.all([
       api('/rest/v1/profiles?select=user_id,name,created_at&order=created_at.asc'),
-      api('/rest/v1/progress?select=user_id,data,updated_at')
+      api('/rest/v1/progress?select=user_id,data,updated_at'),
+      api('/rest/v1/teachers?select=user_id')
     ]);
-    if(!p.ok || !g.ok) throw new Error('load');
+    if(!p.ok || !g.ok || !tt.ok) throw new Error('load');
+    const tset = {}; (tt.body||[]).forEach(x=>{ tset[x.user_id] = true; });
     const map = {}; (g.body||[]).forEach(x=>{ map[x.user_id] = x; });
-    return (p.body||[]).filter(x=>x.user_id).map(x=>({ id:x.user_id, name:x.name, created:x.created_at, row: map[x.user_id]||null }));
+    return (p.body||[]).filter(x=>x.user_id && !tset[x.user_id]).map(x=>({ id:x.user_id, name:x.name, created:x.created_at, row: map[x.user_id]||null }));
   }
 
   function show(opt){
@@ -427,7 +429,7 @@ const TEACHER = (function(){
     const nL = LESSONS.length, nC = CARDS.length;
 
     function bar(extra){
-      return '<div class="bar"><div><h1>👩‍🏫 학생 학습 현황</h1><div class="mut">구리고 2-2 중간고사 · 화법과 언어</div></div><div class="sp"></div>'+(extra||'')+
+      return '<div class="tbar"><div><h1>👩‍🏫 학생 학습 현황</h1><div class="mut">구리고 2-2 중간고사 · 화법과 언어</div></div><div class="sp"></div>'+(extra||'')+
         '<button class="tb" data-t="refresh">🔄 새로고침</button><button class="tb" data-t="app">📘 학생 화면 보기</button><button class="tb" data-t="pw">🔑</button><button class="tb" data-t="logout">로그아웃</button></div>';
     }
     function listView(){
